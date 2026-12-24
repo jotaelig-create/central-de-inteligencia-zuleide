@@ -1,10 +1,15 @@
+
 from fastapi import FastAPI
+
+from sources import router as sources_router
 
 app = FastAPI(
     title="Central de Inteligência Zuleide",
     description="Sistema central de coleta, organização e análise de informações sobre criptomoedas.",
-    version="1.0.0"
+    version="1.1.0"
 )
+
+app.include_router(sources_router)
 
 
 @app.get("/")
