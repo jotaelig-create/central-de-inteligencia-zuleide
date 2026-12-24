@@ -3,7 +3,9 @@ import os
 from datetime import datetime, timezone
 from typing import Optional
 
+import httpx
 import psycopg
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -22,23 +24,23 @@ def get_connection():
     database_url = os.getenv("DATABASE_URL")
 
     if not database_url:
-        raise RuntimeError("DATABASE_URL não configurada.")
+        raise Exception("DATABASE_URL não configurada.")
 
     return psycopg.connect(database_url)
 
 
 def create_table():
-    with get_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute("""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS sources (
                     id BIGSERIAL PRIMARY KEY,
                     name VARCHAR(100) NOT NULL,
-                    category TEXT NOT NULL,
+                    category VARCHAR(100) NOT NULL,
                     api_url TEXT NOT NULL,
                     description TEXT,
-                    status TEXT NOT NULL DEFAULT 'registered',
-                    created_at TIMESTAMPTZ NOT NULL
+                    status VARCHAR(30) DEFAULT 'active',
+                    created_at TIMESTAMPTZ DEFAULT NOW()
                 )
             """)
 
@@ -46,10 +48,10 @@ def create_table():
 @router.get("/test-connection")
 def test_connection():
     try:
-        with get_connection() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT 1")
-                result = cursor.fetchone()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                result = cur.fetchone()
 
         return {
             "database": "connected",
@@ -68,57 +70,58 @@ def list_sources():
     try:
         create_table()
 
-        with get_connection() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("""
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
                     SELECT id, name, category, api_url,
                            description, status, created_at
                     FROM sources
                     ORDER BY id
                 """)
 
-                rows = cursor.fetchall()
+                rows = cur.fetchall()
+
+        sources = []
+
+        for row in rows:
+            sources.append({
+                "id": row[0],
+                "name": row[1],
+                "category": row[2],
+                "api_url": row[3],
+                "description": row[4],
+                "status": row[5],
+                "created_at": row[6]
+            })
 
         return {
-            "total": len(rows),
-            "sources": [
-                {
-                    "id": row[0],
-                    "name": row[1],
-                    "category": row[2],
-                    "api_url": row[3],
-                    "description": row[4],
-                    "status": row[5],
-                    "created_at": row[6].isoformat()
-                }
-                for row in rows
-            ]
+            "total": len(sources),
+            "sources": sources
         }
 
     except Exception:
         raise HTTPException(
             status_code=503,
-            detail="Erro ao consultar as fontes de dados."
+            detail="Não foi possível consultar as fontes."
         )
 
 
 @router.post("/")
-def register_source(source: Source):
+def add_source(source: Source):
     try:
         create_table()
 
-        with get_connection() as connection:
-            with connection.cursor() as cursor:
-
-                cursor.execute("""
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
                     SELECT id
                     FROM sources
                     WHERE LOWER(name) = LOWER(%s)
                        OR LOWER(api_url) = LOWER(%s)
                     LIMIT 1
-                """, (source.name.strip(), source.api_url.strip()))
+                """, (source.name, source.api_url))
 
-                existing = cursor.fetchone()
+                existing = cur.fetchone()
 
                 if existing:
                     raise HTTPException(
@@ -126,21 +129,19 @@ def register_source(source: Source):
                         detail="Essa fonte já está cadastrada."
                     )
 
-                cursor.execute("""
+                cur.execute("""
                     INSERT INTO sources
-                    (name, category, api_url, description, status, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    (name, category, api_url, description)
+                    VALUES (%s, %s, %s, %s)
                     RETURNING id
                 """, (
-                    source.name.strip(),
+                    source.name,
                     source.category,
-                    source.api_url.strip(),
-                    source.description,
-                    "registered",
-                    datetime.now(timezone.utc)
+                    source.api_url,
+                    source.description
                 ))
 
-                new_id = cursor.fetchone()[0]
+                new_id = cur.fetchone()[0]
 
         return {
             "message": "Fonte cadastrada com sucesso.",
@@ -154,5 +155,64 @@ def register_source(source: Source):
     except Exception:
         raise HTTPException(
             status_code=503,
-            detail="Erro ao cadastrar a fonte de dados."
+            detail="Não foi possível cadastrar a fonte."
+        )
+
+
+@router.get("/coingecko")
+def collect_coingecko():
+    url = (
+        "https://api.coingecko.com/api/v3/simple/price"
+        "?ids=bitcoin,ethereum,solana"
+        "&vs_currencies=brl"
+        "&include_last_updated_at=true"
+    )
+
+    try:
+        response = httpx.get(url, timeout=20)
+        response.raise_for_status()
+
+        data = response.json()
+
+        required_assets = ["bitcoin", "ethereum", "solana"]
+
+        for asset in required_assets:
+            if asset not in data or "brl" not in data[asset]:
+                raise HTTPException(
+                    status_code=502,
+                    detail="A CoinGecko retornou dados incompletos."
+                )
+
+            if data[asset]["brl"] < 0:
+                raise HTTPException(
+                    status_code=502,
+                    detail="A CoinGecko retornou um preço inválido."
+                )
+
+        return {
+            "source": "CoinGecko",
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "currency": "BRL",
+            "data": data
+        }
+
+    except HTTPException:
+        raise
+
+    except httpx.HTTPStatusError as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"A CoinGecko respondeu com status {error.response.status_code}."
+        )
+
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível acessar a CoinGecko."
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Erro ao processar os dados da CoinGecko."
         )
