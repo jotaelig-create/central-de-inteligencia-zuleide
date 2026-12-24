@@ -1,8 +1,10 @@
 
+import os
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter
+import psycopg
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 
@@ -16,27 +18,121 @@ class Source(BaseModel):
     description: Optional[str] = None
 
 
-sources = []
+def get_connection():
+    database_url = os.getenv("DATABASE_URL")
+
+    if not database_url:
+        raise RuntimeError("DATABASE_URL não configurada.")
+
+    return psycopg.connect(database_url)
+
+
+def create_table():
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS sources (
+                    id BIGSERIAL PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL,
+                    category TEXT NOT NULL,
+                    api_url TEXT NOT NULL,
+                    description TEXT,
+                    status TEXT NOT NULL DEFAULT 'registered',
+                    created_at TIMESTAMPTZ NOT NULL
+                )
+            """)
+
+
+@router.get("/test-connection")
+def test_connection():
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                result = cursor.fetchone()
+
+        return {
+            "database": "connected",
+            "test": result[0]
+        }
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível conectar ao banco de dados."
+        )
 
 
 @router.get("/")
 def list_sources():
-    return {
-        "total": len(sources),
-        "sources": sources
-    }
+    try:
+        create_table()
+
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT id, name, category, api_url,
+                           description, status, created_at
+                    FROM sources
+                    ORDER BY id
+                """)
+
+                rows = cursor.fetchall()
+
+        return {
+            "total": len(rows),
+            "sources": [
+                {
+                    "id": row[0],
+                    "name": row[1],
+                    "category": row[2],
+                    "api_url": row[3],
+                    "description": row[4],
+                    "status": row[5],
+                    "created_at": row[6].isoformat()
+                }
+                for row in rows
+            ]
+        }
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Erro ao consultar as fontes de dados."
+        )
 
 
 @router.post("/")
 def register_source(source: Source):
-    new_source = source.model_dump()
-    new_source["id"] = len(sources) + 1
-    new_source["status"] = "registered"
-    new_source["created_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        create_table()
 
-    sources.append(new_source)
+        with get_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    INSERT INTO sources
+                    (name, category, api_url, description, status, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                """, (
+                    source.name,
+                    source.category,
+                    source.api_url,
+                    source.description,
+                    "registered",
+                    datetime.now(timezone.utc)
+                ))
 
-    return {
-        "message": "Fonte cadastrada com sucesso.",
-        "source": new_source
-    }
+                new_id = cursor.fetchone()[0]
+
+        return {
+            "message": "Fonte cadastrada com sucesso.",
+            "id": new_id,
+            "source": source.model_dump()
+        }
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Erro ao cadastrar a fonte de dados."
+        )
