@@ -109,15 +109,32 @@ def register_source(source: Source):
 
         with get_connection() as connection:
             with connection.cursor() as cursor:
+
+                cursor.execute("""
+                    SELECT id
+                    FROM sources
+                    WHERE LOWER(name) = LOWER(%s)
+                       OR LOWER(api_url) = LOWER(%s)
+                    LIMIT 1
+                """, (source.name.strip(), source.api_url.strip()))
+
+                existing = cursor.fetchone()
+
+                if existing:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Essa fonte já está cadastrada."
+                    )
+
                 cursor.execute("""
                     INSERT INTO sources
                     (name, category, api_url, description, status, created_at)
                     VALUES (%s, %s, %s, %s, %s, %s)
                     RETURNING id
                 """, (
-                    source.name,
+                    source.name.strip(),
                     source.category,
-                    source.api_url,
+                    source.api_url.strip(),
                     source.description,
                     "registered",
                     datetime.now(timezone.utc)
@@ -130,6 +147,9 @@ def register_source(source: Source):
             "id": new_id,
             "source": source.model_dump()
         }
+
+    except HTTPException:
+        raise
 
     except Exception:
         raise HTTPException(
