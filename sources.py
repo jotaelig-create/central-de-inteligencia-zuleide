@@ -39,7 +39,7 @@ BRL_SOURCES = [
 USD_SOURCES = [
     "Kraken",
     "Coinbase",
-    "OKX"
+    "Gemini"
 ]
 
 SOURCE_MAX_AGE_MINUTES = {
@@ -50,7 +50,7 @@ SOURCE_MAX_AGE_MINUTES = {
     "Brasil Bitcoin": 1440,
     "Kraken": 30,
     "Coinbase": 30,
-    "OKX": 30
+    "Gemini": 30
 }
 
 COMPLEMENTARY_SOURCES = ["Brasil Bitcoin"]
@@ -67,7 +67,7 @@ KRAKEN_URL = "https://api.kraken.com/0/public/Ticker"
 
 COINBASE_URL = "https://api.exchange.coinbase.com"
 
-OKX_URL = "https://www.okx.com/api/v5/market/ticker"
+GEMINI_URL = "https://api.gemini.com/v1/pubticker"
 
 
 # ============================================================
@@ -758,6 +758,11 @@ def collect_foxbit():
             if updated_at is None:
                 continue
 
+            rolling = item.get("rolling_24h", {})
+
+            if not isinstance(rolling, dict):
+                rolling = {}
+
             prices.append(make_price(
                 symbol,
                 price,
@@ -766,9 +771,7 @@ def collect_foxbit():
                 updated_at,
                 timestamp_type="last_trade",
                 market=market,
-                trade_count=item.get(
-                    "rolling_24h", {}
-                ).get("trades_count"),
+                trade_count=rolling.get("trades_count"),
                 bid=item.get("best_bid"),
                 ask=item.get("best_ask")
             ))
@@ -826,7 +829,7 @@ def collect_coingecko():
         )
 
         response = http_get(url)
-        
+
         data = response.json()
 
         names = {
@@ -1003,7 +1006,6 @@ def collect_kraken():
     if cached:
         return cached
 
-    # Kraken usa XBT para Bitcoin.
     pairs = ["XBTUSD", "ETHUSD", "SOLUSD"]
 
     symbol_mapping = {
@@ -1058,9 +1060,6 @@ def collect_kraken():
             if price <= 0:
                 continue
 
-            # O ticker público da Kraken não fornece um timestamp
-            # individual da última negociação.
-            # A coleta é registrada explicitamente como fallback.
             collection_time = datetime.now(timezone.utc)
 
             prices.append(make_price(
@@ -1203,65 +1202,82 @@ def collect_coinbase():
 
 
 # ============================================================
-# OKX - USD
+# GEMINI - USD
 # ============================================================
 
-def collect_okx():
+def collect_gemini():
 
-    source_name = "OKX"
+    source_name = "Gemini"
 
-    cached = cached_result("okx")
+    cached = cached_result("gemini")
 
     if cached:
         return cached
 
-    instruments = {
-        "BTC-USD": "BTC",
-        "ETH-USD": "ETH",
-        "SOL-USD": "SOL"
+    products = {
+        "btcusd": "BTC",
+        "ethusd": "ETH",
+        "solusd": "SOL"
     }
 
     prices = []
 
     try:
 
-        for instrument, symbol in instruments.items():
+        for product_id, symbol in products.items():
+
+            url = f"{GEMINI_URL}/{product_id}"
 
             response = http_get(
-                OKX_URL,
-                params={"instId": instrument},
+                url,
                 headers={
                     "Accept": "application/json",
                     "User-Agent": "Zuleide-Crypto-Monitor/1.0"
                 }
             )
 
-            payload = response.json()
+            data = response.json()
 
-            if str(payload.get("code")) != "0":
+            if not isinstance(data, dict):
                 continue
-
-            data = payload.get("data", [])
-
-            if not data:
-                continue
-
-            item = data[0]
 
             try:
-                price = float(item.get("last"))
+                price = float(data.get("last"))
             except (TypeError, ValueError):
                 continue
 
             if price <= 0:
                 continue
 
+            volume = data.get("volume", {})
+
+            if not isinstance(volume, dict):
+                volume = {}
+
             timestamp = parse_market_timestamp(
-                item.get("ts")
+                volume.get("timestamp")
             )
 
             if timestamp is None:
-                continue
+
+                timestamp = datetime.now(timezone.utc)
+
+                timestamp_type = "collection_fallback"
+
+                timestamp_note = (
+                    "Timestamp do ticker indisponível. "
+                    "Foi utilizado o horário da coleta."
+                )
+
+            else:
+
+                timestamp_type = "ticker_volume_timestamp"
+
+                timestamp_note = (
+                    "Timestamp associado ao volume de 24 horas "
+                    "da Gemini, não ao horário individual "
+                    "da última negociação."
+                )
 
             prices.append(make_price(
                 symbol,
@@ -1269,28 +1285,30 @@ def collect_okx():
                 "USD",
                 source_name,
                 timestamp,
-                timestamp_type="exchange_timestamp",
-                instrument=instrument,
-                bid=item.get("bidPx"),
-                ask=item.get("askPx"),
-                volume_24h=item.get("vol24h")
+                timestamp_type=timestamp_type,
+                timestamp_note=timestamp_note,
+                product_id=product_id.upper(),
+                bid=data.get("bid"),
+                ask=data.get("ask"),
+                base_volume=volume.get(symbol),
+                quote_volume=volume.get("USD")
             ))
 
         if not prices:
             raise HTTPException(
                 status_code=502,
-                detail="OKX não retornou preços USD válidos."
+                detail="Gemini não retornou preços USD válidos."
             )
 
         save_market_history(prices)
 
-        return save_cached_result("okx", {
+        return save_cached_result("gemini", {
             "source": source_name,
             "status": "success",
             "total": len(prices),
             "prices": prices,
             "cached": False,
-            "endpoint": OKX_URL
+            "endpoint": GEMINI_URL
         })
 
     except HTTPException:
@@ -1299,7 +1317,7 @@ def collect_okx():
     except Exception as e:
         raise HTTPException(
             status_code=502,
-            detail=f"Erro ao consultar OKX: {str(e)}"
+            detail=f"Erro ao consultar Gemini: {str(e)}"
         )
 
 
@@ -1476,9 +1494,9 @@ def coinbase_route():
     return collect_coinbase()
 
 
-@router.get("/okx")
-def okx_route():
-    return collect_okx()
+@router.get("/gemini")
+def gemini_route():
+    return collect_gemini()
 
 
 # ============================================================
@@ -2040,7 +2058,7 @@ def compare_prices():
 USD_COLLECTORS = [
     ("Kraken", collect_kraken),
     ("Coinbase", collect_coinbase),
-    ("OKX", collect_okx)
+    ("Gemini", collect_gemini)
 ]
 
 
