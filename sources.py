@@ -25,6 +25,21 @@ MAX_DATA_AGE_MINUTES = 30
 MAX_COMPARISON_TIME_DIFFERENCE_MINUTES = 5
 MAX_DIVERGENCE_PERCENT = 2.0
 
+# Validade individual de cada fonte.
+# Brasil Bitcoin é uma fonte complementar diária.
+SOURCE_MAX_AGE_MINUTES = {
+    "CoinGecko": 30,
+    "CoinMarketCap": 30,
+    "Binance": 30,
+    "Brasil Bitcoin": 1440
+}
+
+# Brasil Bitcoin não participa da sincronização
+# de horários das fontes em tempo real.
+COMPLEMENTARY_SOURCES = [
+    "Brasil Bitcoin"
+]
+
 ASSETS = ["BTC", "ETH", "SOL"]
 
 BRASILBITCOIN_URL = (
@@ -114,7 +129,6 @@ def parse_market_timestamp(value):
         try:
             timestamp = float(value)
 
-            # Converte milissegundos para segundos.
             if timestamp > 100000000000:
                 timestamp = timestamp / 1000
 
@@ -142,6 +156,14 @@ def parse_market_timestamp(value):
             return None
 
     return None
+
+
+def get_source_max_age(source):
+
+    return SOURCE_MAX_AGE_MINUTES.get(
+        source,
+        MAX_DATA_AGE_MINUTES
+    )
 
 
 def save_market_history(prices):
@@ -505,10 +527,6 @@ def collect_brasilbitcoin():
 
         payload = response.json()
 
-        # A API pode retornar:
-        # 1. {"success": true, "data": [...]}
-        # 2. Uma lista direta de tickers.
-
         if isinstance(payload, dict):
 
             if payload.get("success") is False:
@@ -533,7 +551,6 @@ def collect_brasilbitcoin():
                 detail="Formato de resposta inesperado da Brasil Bitcoin."
             )
 
-        # Algumas respostas podem trazer um objeto em vez de lista.
         if isinstance(data, dict):
             data = [data]
 
@@ -571,9 +588,6 @@ def collect_brasilbitcoin():
             if price <= 0:
                 continue
 
-            # Os timestamps do ticker são Unix em segundos.
-            # closeTime é mantido como horário de fechamento
-            # do intervalo informado pela API.
             close_time = parse_market_timestamp(
                 item.get("closeTime")
             )
@@ -587,18 +601,12 @@ def collect_brasilbitcoin():
                 "price": price,
                 "currency": "BRL",
                 "source": source_name,
-
-                # Não substituímos o timestamp da fonte
-                # pelo horário da coleta.
                 "last_updated": close_time,
-
                 "market_open_time": open_time,
                 "market_close_time": close_time,
-
                 "volume": item.get("volume"),
                 "brl_volume": item.get("brlVolume"),
                 "trade_count": item.get("count"),
-
                 "timestamp_type": "market_interval_close"
             })
 
@@ -1004,7 +1012,7 @@ def collect_binance():
         save_market_history(prices)
 
         output = {
-            "source": source_name,
+            "source": "Binance",
             "status": "success",
             "total": len(prices),
             "prices": prices,
@@ -1139,6 +1147,8 @@ def validate_market_record(record):
 
     reasons = []
 
+    source_max_age = get_source_max_age(source)
+
     if price is None or price <= 0:
         reasons.append("Preço inválido ou menor que zero.")
 
@@ -1193,11 +1203,12 @@ def validate_market_record(record):
             )
 
         elif now - updated_at > timedelta(
-            minutes=MAX_DATA_AGE_MINUTES
+            minutes=source_max_age
         ):
 
             reasons.append(
-                "Dados da fonte estão desatualizados."
+                f"Dados da fonte desatualizados. "
+                f"Limite: {source_max_age} minutos."
             )
 
     status = (
@@ -1213,6 +1224,7 @@ def validate_market_record(record):
         "source": source,
         "source_updated_at": updated_at,
         "collected_at": collected_at,
+        "source_max_age_minutes": source_max_age,
         "status": status,
         "checks": {
             "positive_price": (
@@ -1439,9 +1451,13 @@ def compare_market_prices():
                 now
             )
 
+            source_max_age = get_source_max_age(
+                source_name
+            )
+
             if (
                 age < -5
-                or age > MAX_DATA_AGE_MINUTES
+                or age > source_max_age
             ):
 
                 rejected_sources.append({
@@ -1449,7 +1465,8 @@ def compare_market_prices():
                     "reason": (
                         "Cotação fora do limite de atualização."
                     ),
-                    "data_age_minutes": round(age, 2)
+                    "data_age_minutes": round(age, 2),
+                    "maximum_age_minutes": source_max_age
                 })
 
                 continue
@@ -1458,7 +1475,11 @@ def compare_market_prices():
                 "source": source_name,
                 "price": price,
                 "timestamp": timestamp,
-                "age_minutes": round(age, 2)
+                "age_minutes": round(age, 2),
+                "maximum_age_minutes": source_max_age,
+                "complementary": (
+                    source_name in COMPLEMENTARY_SOURCES
+                )
             })
 
         if not valid_prices:
@@ -1486,44 +1507,62 @@ def compare_market_prices():
                 "currency": "BRL",
                 "source_updated_at": item["timestamp"],
                 "data_age_minutes": item["age_minutes"],
+                "complementary_source": item["complementary"],
                 "rejected_sources": rejected_sources
             })
 
             continue
 
-        timestamps = [
-            item["timestamp"]
-            for item in valid_prices
+        # Brasil Bitcoin é complementar e não precisa
+        # estar sincronizada com as fontes em tempo real.
+        reference_prices = [
+            item for item in valid_prices
+            if item["source"] not in COMPLEMENTARY_SOURCES
         ]
 
-        time_difference = (
-            max(timestamps) - min(timestamps)
-        ).total_seconds() / 60
+        time_difference = None
 
-        if (
-            time_difference
-            > MAX_COMPARISON_TIME_DIFFERENCE_MINUTES
-        ):
+        # A sincronização de cinco minutos é aplicada
+        # somente às fontes principais.
+        if len(reference_prices) >= 2:
 
-            results.append({
-                "symbol": symbol,
-                "status": "different_update_times",
-                "available_sources": [
-                    item["source"]
-                    for item in valid_prices
-                ],
-                "time_difference_minutes": round(
-                    time_difference,
-                    2
-                ),
-                "message": (
-                    "As cotações não possuem horários "
-                    "compatíveis para comparação."
-                ),
-                "rejected_sources": rejected_sources
-            })
+            timestamps = [
+                item["timestamp"]
+                for item in reference_prices
+            ]
 
-            continue
+            time_difference = (
+                max(timestamps) - min(timestamps)
+            ).total_seconds() / 60
+
+            if (
+                time_difference
+                > MAX_COMPARISON_TIME_DIFFERENCE_MINUTES
+            ):
+
+                results.append({
+                    "symbol": symbol,
+                    "status": "different_update_times",
+                    "available_sources": [
+                        item["source"]
+                        for item in valid_prices
+                    ],
+                    "reference_sources": [
+                        item["source"]
+                        for item in reference_prices
+                    ],
+                    "time_difference_minutes": round(
+                        time_difference,
+                        2
+                    ),
+                    "message": (
+                        "As fontes principais não possuem "
+                        "horários compatíveis para comparação."
+                    ),
+                    "rejected_sources": rejected_sources
+                })
+
+                continue
 
         prices = [
             item["price"]
@@ -1550,6 +1589,17 @@ def compare_market_prices():
                 for item in valid_prices
             },
 
+            "source_ages_minutes": {
+                item["source"]: item["age_minutes"]
+                for item in valid_prices
+            },
+
+            "complementary_sources": [
+                item["source"]
+                for item in valid_prices
+                if item["complementary"]
+            ],
+
             "reference_average": round(
                 average,
                 8
@@ -1567,10 +1617,16 @@ def compare_market_prices():
                 divergence > MAX_DIVERGENCE_PERCENT
             ),
 
-            "time_difference_minutes": round(
-                time_difference,
-                2
+            "time_difference_minutes": (
+                round(time_difference, 2)
+                if time_difference is not None
+                else None
             ),
+
+            "time_sync_applied_to": [
+                item["source"]
+                for item in reference_prices
+            ],
 
             "rejected_sources": rejected_sources
         })
@@ -1615,11 +1671,20 @@ def compare_market_prices():
             MAX_DIVERGENCE_PERCENT
         ),
 
+        "source_max_age_minutes": SOURCE_MAX_AGE_MINUTES,
+
+        "complementary_sources": COMPLEMENTARY_SOURCES,
+
         "results": results,
 
         "notice": (
-            "A comparação utiliza fontes com preços válidos, "
-            "recentes e horários compatíveis. A média é apenas "
+            "A comparação utiliza fontes com preços válidos. "
+            "CoinGecko, CoinMarketCap e Binance precisam "
+            "ter horários compatíveis de até cinco minutos. "
+            "Brasil Bitcoin é uma fonte complementar, aceita "
+            "com até 24 horas de idade e sem exigência de "
+            "sincronização com as fontes principais. "
+            "A média inclui todas as fontes aceitas e é apenas "
             "uma referência matemática, não representa "
             "necessariamente o preço correto do mercado."
         )
