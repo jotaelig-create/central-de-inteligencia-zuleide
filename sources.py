@@ -20,6 +20,8 @@ MAX_DATA_AGE_MINUTES = 30
 MAX_COMPARISON_TIME_DIFFERENCE_MINUTES = 5
 MAX_DIVERGENCE_PERCENT = 2.0
 
+ASSETS = ["BTC", "ETH", "SOL"]
+
 
 class Source(BaseModel):
     name: str = Field(min_length=2, max_length=100)
@@ -30,10 +32,8 @@ class Source(BaseModel):
 
 def get_connection():
     database_url = os.getenv("DATABASE_URL")
-
     if not database_url:
         raise Exception("DATABASE_URL não configurada.")
-
     return psycopg.connect(database_url)
 
 
@@ -75,8 +75,27 @@ def create_table():
                     cooldown_until TIMESTAMPTZ
                 )
             """)
-
         conn.commit()
+
+
+def parse_market_timestamp(value):
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            )
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+        except ValueError:
+            return None
+
+    return None
 
 
 def save_market_history(prices):
@@ -86,21 +105,14 @@ def save_market_history(prices):
     with get_connection() as conn:
         with conn.cursor() as cur:
             for item in prices:
-                updated_at = item.get("last_updated")
-
-                if isinstance(updated_at, str):
-                    updated_at = datetime.fromisoformat(
-                        updated_at.replace("Z", "+00:00")
-                    )
+                updated_at = parse_market_timestamp(
+                    item.get("last_updated")
+                )
 
                 cur.execute("""
                     INSERT INTO market_history (
-                        symbol,
-                        price,
-                        currency,
-                        source,
-                        source_updated_at,
-                        collected_at
+                        symbol, price, currency, source,
+                        source_updated_at, collected_at
                     )
                     VALUES (%s, %s, %s, %s, %s, %s)
                 """, (
@@ -111,7 +123,6 @@ def save_market_history(prices):
                     updated_at,
                     collected_at
                 ))
-
         conn.commit()
 
 
@@ -123,12 +134,8 @@ def get_latest_prices(source=None):
             if source:
                 cur.execute("""
                     SELECT DISTINCT ON (symbol)
-                        symbol,
-                        price,
-                        currency,
-                        source,
-                        source_updated_at,
-                        collected_at
+                        symbol, price, currency, source,
+                        source_updated_at, collected_at
                     FROM market_history
                     WHERE source = %s
                     ORDER BY symbol, collected_at DESC
@@ -136,12 +143,8 @@ def get_latest_prices(source=None):
             else:
                 cur.execute("""
                     SELECT DISTINCT ON (symbol)
-                        symbol,
-                        price,
-                        currency,
-                        source,
-                        source_updated_at,
-                        collected_at
+                        symbol, price, currency, source,
+                        source_updated_at, collected_at
                     FROM market_history
                     ORDER BY symbol, collected_at DESC
                 """)
@@ -171,28 +174,24 @@ def get_source_cooldown(source):
                 FROM source_fetch_state
                 WHERE source = %s
             """, (source,))
-
             row = cur.fetchone()
 
-    if not row or not row[0]:
-        return False
-
-    return row[0] > datetime.now(timezone.utc)
+    return bool(
+        row and row[0]
+        and row[0] > datetime.now(timezone.utc)
+    )
 
 
 def set_source_cooldown(source, seconds):
     now = datetime.now(timezone.utc)
     cooldown_until = now + timedelta(seconds=seconds)
-
     create_table()
 
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO source_fetch_state (
-                    source,
-                    last_attempt_at,
-                    cooldown_until
+                    source, last_attempt_at, cooldown_until
                 )
                 VALUES (%s, %s, %s)
                 ON CONFLICT (source)
@@ -200,7 +199,6 @@ def set_source_cooldown(source, seconds):
                     last_attempt_at = EXCLUDED.last_attempt_at,
                     cooldown_until = EXCLUDED.cooldown_until
             """, (source, now, cooldown_until))
-
         conn.commit()
 
 
@@ -211,9 +209,7 @@ def clear_source_cooldown(source):
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO source_fetch_state (
-                    source,
-                    last_attempt_at,
-                    cooldown_until
+                    source, last_attempt_at, cooldown_until
                 )
                 VALUES (%s, %s, NULL)
                 ON CONFLICT (source)
@@ -221,7 +217,6 @@ def clear_source_cooldown(source):
                     last_attempt_at = EXCLUDED.last_attempt_at,
                     cooldown_until = NULL
             """, (source, datetime.now(timezone.utc)))
-
         conn.commit()
 
 
@@ -232,21 +227,19 @@ def get_database_fallback():
 
     for item in records:
         collected_at = item["collected_at"]
-        age_minutes = None
+        age = None
 
         if collected_at:
-            age_minutes = round(
-                (now - collected_at).total_seconds() / 60,
-                2
+            age = round(
+                (now - collected_at).total_seconds() / 60, 2
             )
 
         results.append({
             **item,
             "cached": True,
-            "data_age_minutes": age_minutes,
+            "data_age_minutes": age,
             "is_stale": (
-                age_minutes is None
-                or age_minutes > MAX_DATA_AGE_MINUTES
+                age is None or age > MAX_DATA_AGE_MINUTES
             )
         })
 
@@ -258,13 +251,9 @@ def collect_coinmarketcap():
     cached = market_cache.get("coinmarketcap")
 
     if cached and now - cached["time"] < CACHE_DURATION:
-        return {
-            **cached["data"],
-            "cached": True
-        }
+        return {**cached["data"], "cached": True}
 
     api_key = os.getenv("COINMARKETCAP_API_KEY")
-
     if not api_key:
         raise HTTPException(
             status_code=500,
@@ -276,20 +265,14 @@ def collect_coinmarketcap():
         "cryptocurrency/quotes/latest"
     )
 
-    headers = {
-        "X-CMC_PRO_API_KEY": api_key
-    }
-
-    params = {
-        "symbol": "BTC,ETH,SOL",
-        "convert": "BRL"
-    }
-
     try:
         response = httpx.get(
             url,
-            headers=headers,
-            params=params,
+            headers={"X-CMC_PRO_API_KEY": api_key},
+            params={
+                "symbol": ",".join(ASSETS),
+                "convert": "BRL"
+            },
             timeout=20
         )
 
@@ -306,13 +289,11 @@ def collect_coinmarketcap():
             )
 
         response.raise_for_status()
-
         data = response.json().get("data", {})
         prices = []
 
-        for symbol in ["BTC", "ETH", "SOL"]:
+        for symbol in ASSETS:
             coin = data.get(symbol)
-
             if not coin:
                 continue
 
@@ -325,7 +306,7 @@ def collect_coinmarketcap():
 
             prices.append({
                 "symbol": symbol,
-                "price": price,
+                "price": float(price),
                 "currency": "BRL",
                 "source": "CoinMarketCap",
                 "last_updated": updated_at
@@ -341,6 +322,7 @@ def collect_coinmarketcap():
 
         output = {
             "source": "CoinMarketCap",
+            "status": "success",
             "total": len(prices),
             "prices": prices,
             "cached": False
@@ -350,17 +332,12 @@ def collect_coinmarketcap():
             "time": now,
             "data": output
         }
-
         return output
 
     except HTTPException:
         raise
-
     except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 @router.get("/test-connection")
@@ -371,16 +348,10 @@ def test_connection():
                 cur.execute("SELECT 1")
                 result = cur.fetchone()
 
-        return {
-            "database": "connected",
-            "test": result[0]
-        }
+        return {"database": "connected", "test": result[0]}
 
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @router.get("/")
@@ -391,17 +362,11 @@ def list_sources():
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT
-                        id,
-                        name,
-                        category,
-                        api_url,
-                        description,
-                        created_at
+                    SELECT id, name, category, api_url,
+                           description, created_at
                     FROM sources
                     ORDER BY id
                 """)
-
                 rows = cur.fetchall()
 
         return [
@@ -417,10 +382,7 @@ def list_sources():
         ]
 
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @router.post("/")
@@ -431,8 +393,7 @@ def add_source(source: Source):
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT id
-                    FROM sources
+                    SELECT id FROM sources
                     WHERE LOWER(name) = LOWER(%s)
                        OR LOWER(api_url) = LOWER(%s)
                 """, (source.name, source.api_url))
@@ -445,10 +406,7 @@ def add_source(source: Source):
 
                 cur.execute("""
                     INSERT INTO sources (
-                        name,
-                        category,
-                        api_url,
-                        description
+                        name, category, api_url, description
                     )
                     VALUES (%s, %s, %s, %s)
                     RETURNING id
@@ -458,9 +416,7 @@ def add_source(source: Source):
                     source.api_url,
                     source.description
                 ))
-
                 source_id = cur.fetchone()[0]
-
             conn.commit()
 
         return {
@@ -471,12 +427,8 @@ def add_source(source: Source):
 
     except HTTPException:
         raise
-
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @router.get("/coingecko")
@@ -503,10 +455,8 @@ def collect_coingecko():
 
         if response.status_code == 429:
             set_source_cooldown(
-                source_name,
-                COINGECKO_COOLDOWN
+                source_name, COINGECKO_COOLDOWN
             )
-
             return {
                 "source": source_name,
                 "status": "rate_limited",
@@ -539,13 +489,12 @@ def collect_coingecko():
 
             if timestamp:
                 updated_at = datetime.fromtimestamp(
-                    timestamp,
-                    timezone.utc
+                    timestamp, timezone.utc
                 )
 
             prices.append({
                 "symbol": symbol,
-                "price": price,
+                "price": float(price),
                 "currency": "BRL",
                 "source": source_name,
                 "last_updated": updated_at
@@ -570,17 +519,100 @@ def collect_coingecko():
 
     except HTTPException:
         raise
-
     except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 @router.get("/coinmarketcap")
 def coinmarketcap_route():
     return collect_coinmarketcap()
+
+
+@router.get("/binance")
+def collect_binance():
+    source_name = "Binance"
+    now = time.time()
+    cached = market_cache.get("binance")
+
+    if cached and now - cached["time"] < CACHE_DURATION:
+        return {**cached["data"], "cached": True}
+
+    url = "https://data-api.binance.vision/api/v3/ticker/24hr"
+    symbols = ["BTCBRL", "ETHBRL", "SOLBRL"]
+
+    try:
+        response = httpx.get(
+            url,
+            params={"symbols": '["BTCBRL","ETHBRL","SOLBRL"]'},
+            timeout=20
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if isinstance(data, dict):
+            data = [data]
+
+        prices = []
+
+        for item in data:
+            pair = item.get("symbol")
+            symbol = pair.replace("BRL", "") if pair else None
+
+            if symbol not in ASSETS:
+                continue
+
+            price = item.get("lastPrice")
+            close_time = item.get("closeTime")
+
+            if price is None or float(price) <= 0 or not close_time:
+                continue
+
+            updated_at = datetime.fromtimestamp(
+                int(close_time) / 1000,
+                timezone.utc
+            )
+
+            prices.append({
+                "symbol": symbol,
+                "price": float(price),
+                "currency": "BRL",
+                "source": source_name,
+                "last_updated": updated_at
+            })
+
+        if not prices:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Binance não retornou pares BRL válidos "
+                    "para BTC, ETH e SOL."
+                )
+            )
+
+        save_market_history(prices)
+
+        output = {
+            "source": source_name,
+            "status": "success",
+            "total": len(prices),
+            "prices": prices,
+            "cached": False
+        }
+
+        market_cache["binance"] = {
+            "time": now,
+            "data": output
+        }
+
+        return output
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erro ao consultar Binance: {str(e)}"
+        )
 
 
 @router.get("/history")
@@ -595,14 +627,8 @@ def get_market_history(
             with conn.cursor() as cur:
                 if symbol:
                     cur.execute("""
-                        SELECT
-                            id,
-                            symbol,
-                            price,
-                            currency,
-                            source,
-                            source_updated_at,
-                            collected_at
+                        SELECT id, symbol, price, currency,
+                               source, source_updated_at, collected_at
                         FROM market_history
                         WHERE UPPER(symbol) = UPPER(%s)
                         ORDER BY collected_at DESC
@@ -610,19 +636,12 @@ def get_market_history(
                     """, (symbol, limit))
                 else:
                     cur.execute("""
-                        SELECT
-                            id,
-                            symbol,
-                            price,
-                            currency,
-                            source,
-                            source_updated_at,
-                            collected_at
+                        SELECT id, symbol, price, currency,
+                               source, source_updated_at, collected_at
                         FROM market_history
                         ORDER BY collected_at DESC
                         LIMIT %s
                     """, (limit,))
-
                 rows = cur.fetchall()
 
         history = [
@@ -638,23 +657,15 @@ def get_market_history(
             for row in rows
         ]
 
-        return {
-            "total": len(history),
-            "history": history
-        }
+        return {"total": len(history), "history": history}
 
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 def validate_market_record(record):
     now = datetime.now(timezone.utc)
-
     symbol, price, currency, source, updated_at, collected_at = record
-
     reasons = []
 
     if price is None or price <= 0:
@@ -715,21 +726,15 @@ def validate_market_data():
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT DISTINCT ON (symbol)
-                        symbol,
-                        price,
-                        currency,
-                        source,
-                        source_updated_at,
-                        collected_at
+                        symbol, price, currency, source,
+                        source_updated_at, collected_at
                     FROM market_history
                     ORDER BY symbol, collected_at DESC
                 """)
-
                 rows = cur.fetchall()
 
         results = [
-            validate_market_record(row)
-            for row in rows
+            validate_market_record(row) for row in rows
         ]
 
         valid_count = sum(
@@ -753,297 +758,202 @@ def validate_market_data():
         }
 
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @router.get("/market")
 def get_market():
-    try:
-        try:
-            gecko = collect_coingecko()
+    providers = [
+        ("CoinGecko", collect_coingecko),
+        ("Binance", collect_binance),
+        ("CoinMarketCap", collect_coinmarketcap)
+    ]
 
-            if gecko.get("status") == "success":
+    errors = {}
+
+    for provider, collector in providers:
+        try:
+            result = collector()
+
+            if result.get("status") in ("success", None):
                 return {
                     "status": "success",
-                    "provider": "CoinGecko",
-                    "fallback_used": False,
-                    "data": gecko
+                    "provider": provider,
+                    "fallback_used": provider != "CoinGecko",
+                    "data": result
                 }
 
-        except Exception:
-            pass
+        except Exception as e:
+            errors[provider] = str(e)
 
-        try:
-            cmc = collect_coinmarketcap()
-
-            return {
-                "status": "success",
-                "provider": "CoinMarketCap",
-                "fallback_used": True,
-                "data": cmc
-            }
-
-        except Exception:
-            pass
-
-        fallback = get_database_fallback()
-
-        return {
-            "status": "cached_only",
-            "provider": "Supabase",
-            "message": (
-                "Fontes externas indisponíveis. "
-                "Dados armazenados apresentados com suas datas."
-            ),
-            "data": fallback
-        }
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e)
-        )
+    return {
+        "status": "cached_only",
+        "provider": "Supabase",
+        "message": (
+            "Fontes externas indisponíveis. "
+            "Dados armazenados apresentados com suas datas."
+        ),
+        "errors": errors,
+        "data": get_database_fallback()
+    }
 
 
-def parse_market_timestamp(value):
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
+def get_price_age(timestamp, now):
+    if not timestamp:
+        return None
 
-        return value
-
-    if isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(
-                value.replace("Z", "+00:00")
-            )
-
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-
-            return parsed
-
-        except ValueError:
-            return None
-
-    return None
+    return (now - timestamp).total_seconds() / 60
 
 
 def compare_market_prices():
     now = datetime.now(timezone.utc)
 
-    gecko_data = None
-    cmc_data = None
+    collectors = [
+        ("CoinGecko", collect_coingecko),
+        ("CoinMarketCap", collect_coinmarketcap),
+        ("Binance", collect_binance)
+    ]
 
-    source_status = {
-        "CoinGecko": "not_checked",
-        "CoinMarketCap": "not_checked"
-    }
+    source_data = {}
+    source_status = {}
 
-    # Consulta CoinGecko
-    try:
-        gecko_result = collect_coingecko()
+    for name, collector in collectors:
+        try:
+            result = collector()
 
-        if gecko_result.get("status") == "success":
-            gecko_data = gecko_result
-            source_status["CoinGecko"] = "available"
-        else:
-            source_status["CoinGecko"] = gecko_result.get(
-                "status",
-                "unavailable"
-            )
+            if result.get("status") == "success":
+                source_data[name] = {
+                    item["symbol"]: item
+                    for item in result.get("prices", [])
+                }
+                source_status[name] = "available"
+            else:
+                source_status[name] = result.get(
+                    "status", "unavailable"
+                )
 
-    except Exception as e:
-        source_status["CoinGecko"] = "error"
-        source_status["CoinGecko_error"] = str(e)
-
-    # Consulta CoinMarketCap independentemente da primeira fonte
-    try:
-        cmc_data = collect_coinmarketcap()
-        source_status["CoinMarketCap"] = "available"
-
-    except Exception as e:
-        source_status["CoinMarketCap"] = "error"
-        source_status["CoinMarketCap_error"] = str(e)
-
-    gecko_prices = {
-        item["symbol"]: item
-        for item in (gecko_data or {}).get("prices", [])
-    }
-
-    cmc_prices = {
-        item["symbol"]: item
-        for item in (cmc_data or {}).get("prices", [])
-    }
+        except Exception as e:
+            source_status[name] = "error"
+            source_status[name + "_error"] = str(e)
 
     results = []
 
-    for symbol in ["BTC", "ETH", "SOL"]:
-        gecko = gecko_prices.get(symbol)
-        cmc = cmc_prices.get(symbol)
+    for symbol in ASSETS:
+        valid_prices = []
+        rejected_sources = []
 
-        # Nenhuma fonte disponível
-        if not gecko and not cmc:
+        for source_name, data in source_data.items():
+            item = data.get(symbol)
+
+            if not item:
+                continue
+
+            price = float(item["price"])
+            timestamp = parse_market_timestamp(
+                item.get("last_updated")
+            )
+
+            if price <= 0 or timestamp is None:
+                rejected_sources.append({
+                    "source": source_name,
+                    "reason": "Preço ou horário inválido."
+                })
+                continue
+
+            age = get_price_age(timestamp, now)
+
+            if age < -5 or age > MAX_DATA_AGE_MINUTES:
+                rejected_sources.append({
+                    "source": source_name,
+                    "reason": "Cotação fora do limite de atualização."
+                })
+                continue
+
+            valid_prices.append({
+                "source": source_name,
+                "price": price,
+                "timestamp": timestamp,
+                "age_minutes": round(age, 2)
+            })
+
+        if not valid_prices:
             results.append({
                 "symbol": symbol,
                 "status": "unavailable",
-                "message": (
-                    "Nenhuma fonte forneceu cotação válida."
-                )
+                "message": "Nenhuma fonte forneceu cotação válida.",
+                "rejected_sources": rejected_sources
             })
             continue
 
-        # Apenas uma fonte disponível
-        if not gecko or not cmc:
-            available = gecko if gecko else cmc
-
-            available_source = (
-                "CoinGecko" if gecko else "CoinMarketCap"
-            )
-
-            price = float(available["price"])
-
-            timestamp = parse_market_timestamp(
-                available.get("last_updated")
-            )
-
-            age = None
-
-            if timestamp:
-                age = round(
-                    (now - timestamp).total_seconds() / 60,
-                    2
-                )
-
-            is_fresh = (
-                age is not None
-                and -5 <= age <= MAX_DATA_AGE_MINUTES
-            )
-
+        if len(valid_prices) == 1:
+            item = valid_prices[0]
             results.append({
                 "symbol": symbol,
-                "status": (
-                    "single_source"
-                    if is_fresh
-                    else "single_source_stale"
-                ),
-                "available_source": available_source,
-                "price": price,
+                "status": "single_source",
+                "available_source": item["source"],
+                "price": item["price"],
                 "currency": "BRL",
-                "source_updated_at": timestamp,
-                "data_age_minutes": age,
-                "message": (
-                    "Cotação disponível, mas não existe "
-                    "uma segunda fonte para comparação."
-                )
-            })
-
-            continue
-
-        # Duas fontes disponíveis
-        gecko_price = float(gecko["price"])
-        cmc_price = float(cmc["price"])
-
-        gecko_time = parse_market_timestamp(
-            gecko.get("last_updated")
-        )
-
-        cmc_time = parse_market_timestamp(
-            cmc.get("last_updated")
-        )
-
-        if gecko_price <= 0 or cmc_price <= 0:
-            results.append({
-                "symbol": symbol,
-                "status": "invalid_price"
+                "source_updated_at": item["timestamp"],
+                "data_age_minutes": item["age_minutes"],
+                "rejected_sources": rejected_sources
             })
             continue
 
-        if not gecko_time or not cmc_time:
-            results.append({
-                "symbol": symbol,
-                "status": "invalid_timestamp"
-            })
-            continue
+        timestamps = [
+            item["timestamp"] for item in valid_prices
+        ]
 
-        gecko_age = (
-            now - gecko_time
+        time_difference = (
+            max(timestamps) - min(timestamps)
         ).total_seconds() / 60
 
-        cmc_age = (
-            now - cmc_time
-        ).total_seconds() / 60
-
-        if gecko_age < -5 or cmc_age < -5:
-            results.append({
-                "symbol": symbol,
-                "status": "invalid_timestamp",
-                "message": "Uma fonte apresentou horário futuro."
-            })
-            continue
-
-        if (
-            gecko_age > MAX_DATA_AGE_MINUTES
-            or cmc_age > MAX_DATA_AGE_MINUTES
-        ):
-            results.append({
-                "symbol": symbol,
-                "status": "stale_data",
-                "message": (
-                    "Uma ou ambas as cotações estão antigas."
-                )
-            })
-            continue
-
-        time_difference = abs(
-            (gecko_time - cmc_time).total_seconds()
-        ) / 60
-
-        if (
-            time_difference
-            > MAX_COMPARISON_TIME_DIFFERENCE_MINUTES
-        ):
+        if time_difference > MAX_COMPARISON_TIME_DIFFERENCE_MINUTES:
             results.append({
                 "symbol": symbol,
                 "status": "different_update_times",
+                "available_sources": [
+                    item["source"] for item in valid_prices
+                ],
                 "time_difference_minutes": round(
-                    time_difference,
-                    2
+                    time_difference, 2
                 ),
                 "message": (
-                    "Os horários das cotações são muito diferentes."
-                )
+                    "As cotações não possuem horários "
+                    "compatíveis para comparação."
+                ),
+                "rejected_sources": rejected_sources
             })
             continue
 
+        prices = [item["price"] for item in valid_prices]
+        average = sum(prices) / len(prices)
+        lowest = min(prices)
+        highest = max(prices)
+
         divergence = (
-            abs(gecko_price - cmc_price)
-            / ((gecko_price + cmc_price) / 2)
+            (highest - lowest) / average
         ) * 100
 
         results.append({
             "symbol": symbol,
             "currency": "BRL",
             "status": "compared",
+            "source_count": len(valid_prices),
             "prices": {
-                "coingecko": gecko_price,
-                "coinmarketcap": cmc_price
+                item["source"]: item["price"]
+                for item in valid_prices
             },
+            "reference_average": round(average, 8),
+            "lowest_price": lowest,
+            "highest_price": highest,
             "divergence_percent": round(divergence, 4),
             "divergence_alert": (
                 divergence > MAX_DIVERGENCE_PERCENT
             ),
             "time_difference_minutes": round(
-                time_difference,
-                2
+                time_difference, 2
             ),
-            "source_ages_minutes": {
-                "coingecko": round(gecko_age, 2),
-                "coinmarketcap": round(cmc_age, 2)
-            }
+            "rejected_sources": rejected_sources
         })
 
     compared = [
@@ -1053,10 +963,7 @@ def compare_market_prices():
 
     single_source = [
         item for item in results
-        if item["status"] in (
-            "single_source",
-            "single_source_stale"
-        )
+        if item["status"] == "single_source"
     ]
 
     if compared:
@@ -1072,16 +979,17 @@ def compare_market_prices():
         "status": overall_status,
         "comparison_available": len(compared) > 0,
         "sources": source_status,
+        "total_sources": len(collectors),
         "total_assets": len(results),
         "compared_assets": len(compared),
         "single_source_assets": len(single_source),
         "divergence_threshold_percent": MAX_DIVERGENCE_PERCENT,
         "results": results,
         "notice": (
-            "Somente ativos com duas fontes válidas, recentes "
-            "e temporalmente compatíveis são comparados. "
-            "Uma divergência não determina automaticamente "
-            "qual fonte está correta."
+            "A comparação utiliza fontes com preços válidos, "
+            "recentes e horários compatíveis. A média é apenas "
+            "uma referência matemática, não representa "
+            "necessariamente o preço correto do mercado."
         )
     }
 
@@ -1093,9 +1001,5 @@ def compare_prices():
 
     except HTTPException:
         raise
-
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=503, detail=str(e))
