@@ -1,4 +1,3 @@
-
 import os
 import time
 from datetime import datetime, timezone, timedelta
@@ -21,6 +20,8 @@ MAX_COMPARISON_TIME_DIFFERENCE_MINUTES = 5
 MAX_DIVERGENCE_PERCENT = 2.0
 
 ASSETS = ["BTC", "ETH", "SOL"]
+
+BRASILBITCOIN_URL = "https://brasilbitcoin.com.br/api/market"
 
 
 class Source(BaseModel):
@@ -83,6 +84,14 @@ def parse_market_timestamp(value):
         if value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value
+
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(
+                value, timezone.utc
+            )
+        except (ValueError, OSError, OverflowError):
+            return None
 
     if isinstance(value, str):
         try:
@@ -338,6 +347,103 @@ def collect_coinmarketcap():
         raise
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+
+def collect_brasilbitcoin():
+    source_name = "Brasil Bitcoin"
+    now = time.time()
+    cached = market_cache.get("brasilbitcoin")
+
+    if cached and now - cached["time"] < CACHE_DURATION:
+        return {**cached["data"], "cached": True}
+
+    try:
+        response = httpx.get(
+            BRASILBITCOIN_URL,
+            timeout=20
+        )
+        response.raise_for_status()
+
+        payload = response.json()
+
+        if not payload.get("success"):
+            raise HTTPException(
+                status_code=502,
+                detail="Brasil Bitcoin retornou success=false."
+            )
+
+        data = payload.get("data", [])
+
+        if isinstance(data, dict):
+            data = [data]
+
+        prices = []
+
+        for item in data:
+            pair = item.get("pair", "")
+
+            if not pair.endswith("BRL"):
+                continue
+
+            symbol = pair[:-3]
+
+            if symbol not in ASSETS:
+                continue
+
+            price = item.get("lastPrice")
+
+            if price is None or float(price) <= 0:
+                continue
+
+            close_time = item.get("closeTime")
+
+            updated_at = parse_market_timestamp(close_time)
+
+            prices.append({
+                "symbol": symbol,
+                "price": float(price),
+                "currency": "BRL",
+                "source": source_name,
+                "last_updated": updated_at,
+                "market_open_time": parse_market_timestamp(
+                    item.get("openTime")
+                ),
+                "market_close_time": updated_at,
+                "volume": item.get("volume"),
+                "brl_volume": item.get("brlVolume"),
+                "trade_count": item.get("count")
+            })
+
+        if not prices:
+            raise HTTPException(
+                status_code=502,
+                detail="Brasil Bitcoin não retornou pares BRL válidos."
+            )
+
+        save_market_history(prices)
+
+        output = {
+            "source": source_name,
+            "status": "success",
+            "total": len(prices),
+            "prices": prices,
+            "cached": False
+        }
+
+        market_cache["brasilbitcoin"] = {
+            "time": now,
+            "data": output
+        }
+
+        return output
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erro ao consultar Brasil Bitcoin: {str(e)}"
+        )
 
 
 @router.get("/test-connection")
@@ -615,6 +721,11 @@ def collect_binance():
         )
 
 
+@router.get("/brasilbitcoin")
+def brasilbitcoin_route():
+    return collect_brasilbitcoin()
+
+
 @router.get("/history")
 def get_market_history(
     symbol: Optional[str] = None,
@@ -766,7 +877,8 @@ def get_market():
     providers = [
         ("CoinGecko", collect_coingecko),
         ("Binance", collect_binance),
-        ("CoinMarketCap", collect_coinmarketcap)
+        ("CoinMarketCap", collect_coinmarketcap),
+        ("Brasil Bitcoin", collect_brasilbitcoin)
     ]
 
     errors = {}
@@ -811,7 +923,8 @@ def compare_market_prices():
     collectors = [
         ("CoinGecko", collect_coingecko),
         ("CoinMarketCap", collect_coinmarketcap),
-        ("Binance", collect_binance)
+        ("Binance", collect_binance),
+        ("Brasil Bitcoin", collect_brasilbitcoin)
     ]
 
     source_data = {}
