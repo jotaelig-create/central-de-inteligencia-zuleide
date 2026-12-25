@@ -7,14 +7,12 @@ from typing import Optional
 import httpx
 import psycopg
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 
 router = APIRouter(prefix="/sources", tags=["Fontes de dados"])
 
-
-# Cache temporário para evitar chamadas repetidas
 market_cache = {}
 CACHE_DURATION = 60
 
@@ -38,6 +36,7 @@ def get_connection():
 def create_table():
     with get_connection() as conn:
         with conn.cursor() as cur:
+
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS sources (
                     id BIGSERIAL PRIMARY KEY,
@@ -49,6 +48,62 @@ def create_table():
                     created_at TIMESTAMPTZ DEFAULT NOW()
                 )
             """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS market_history (
+                    id BIGSERIAL PRIMARY KEY,
+                    symbol VARCHAR(20) NOT NULL,
+                    price NUMERIC(30, 12) NOT NULL,
+                    currency VARCHAR(10) NOT NULL,
+                    source VARCHAR(100) NOT NULL,
+                    source_updated_at TIMESTAMPTZ,
+                    collected_at TIMESTAMPTZ NOT NULL
+                )
+            """)
+
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_market_history_symbol_date
+                ON market_history (symbol, collected_at DESC)
+            """)
+
+
+def save_market_history(prices):
+    collected_at = datetime.now(timezone.utc)
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+
+            for symbol, values in prices.items():
+
+                source_updated_at = values.get("last_updated")
+
+                if source_updated_at:
+                    try:
+                        source_updated_at = datetime.fromisoformat(
+                            source_updated_at.replace("Z", "+00:00")
+                        )
+                    except (ValueError, AttributeError):
+                        source_updated_at = None
+
+                cur.execute("""
+                    INSERT INTO market_history (
+                        symbol,
+                        price,
+                        currency,
+                        source,
+                        source_updated_at,
+                        collected_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                """, (
+                    symbol,
+                    values["price_brl"],
+                    "BRL",
+                    "CoinMarketCap",
+                    source_updated_at,
+                    collected_at
+                ))
 
 
 @router.get("/test-connection")
@@ -315,6 +370,8 @@ def collect_coinmarketcap():
             "cache": False
         }
 
+        save_market_history(prices)
+
         market_cache[cache_key] = {
             "time": current_time,
             "data": output
@@ -341,4 +398,61 @@ def collect_coinmarketcap():
         raise HTTPException(
             status_code=502,
             detail="Erro ao processar os dados da CoinMarketCap."
+        )
+
+
+@router.get("/history")
+def get_market_history(
+    symbol: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=500)
+):
+    try:
+        create_table()
+
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+
+                if symbol:
+                    cur.execute("""
+                        SELECT id, symbol, price, currency,
+                               source, source_updated_at, collected_at
+                        FROM market_history
+                        WHERE UPPER(symbol) = UPPER(%s)
+                        ORDER BY collected_at DESC
+                        LIMIT %s
+                    """, (symbol, limit))
+
+                else:
+                    cur.execute("""
+                        SELECT id, symbol, price, currency,
+                               source, source_updated_at, collected_at
+                        FROM market_history
+                        ORDER BY collected_at DESC
+                        LIMIT %s
+                    """, (limit,))
+
+                rows = cur.fetchall()
+
+        history = []
+
+        for row in rows:
+            history.append({
+                "id": row[0],
+                "symbol": row[1],
+                "price": row[2],
+                "currency": row[3],
+                "source": row[4],
+                "source_updated_at": row[5],
+                "collected_at": row[6]
+            })
+
+        return {
+            "total": len(history),
+            "history": history
+        }
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível consultar o histórico de mercado."
         )
