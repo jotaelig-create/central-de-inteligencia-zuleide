@@ -1,3 +1,4 @@
+
 import os
 import time
 from datetime import datetime, timezone, timedelta
@@ -25,17 +26,14 @@ MAX_DATA_AGE_MINUTES = 30
 MAX_COMPARISON_TIME_DIFFERENCE_MINUTES = 5
 MAX_DIVERGENCE_PERCENT = 2.0
 
-# Validade individual de cada fonte.
-# Brasil Bitcoin é uma fonte complementar diária.
 SOURCE_MAX_AGE_MINUTES = {
     "CoinGecko": 30,
     "CoinMarketCap": 30,
     "Binance": 30,
+    "Foxbit": 30,
     "Brasil Bitcoin": 1440
 }
 
-# Brasil Bitcoin não participa da sincronização
-# de horários das fontes em tempo real.
 COMPLEMENTARY_SOURCES = [
     "Brasil Bitcoin"
 ]
@@ -44,6 +42,10 @@ ASSETS = ["BTC", "ETH", "SOL"]
 
 BRASILBITCOIN_URL = (
     "https://brasilbitcoin.com.br/api/v2/ticker24h"
+)
+
+FOXBIT_URL = (
+    "https://api.foxbit.com.br/rest/v3/markets/ticker/24hr"
 )
 
 
@@ -653,6 +655,152 @@ def collect_brasilbitcoin():
 
 
 # ============================================================
+# FOXBIT
+# ============================================================
+
+def collect_foxbit():
+
+    source_name = "Foxbit"
+
+    now = time.time()
+
+    cached = market_cache.get("foxbit")
+
+    if cached and now - cached["time"] < CACHE_DURATION:
+
+        return {
+            **cached["data"],
+            "cached": True
+        }
+
+    market_mapping = {
+        "btcbrl": "BTC",
+        "ethbrl": "ETH",
+        "solbrl": "SOL"
+    }
+
+    try:
+
+        response = httpx.get(
+            FOXBIT_URL,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "Zuleide-Crypto-Monitor/1.0"
+            },
+            timeout=20
+        )
+
+        response.raise_for_status()
+
+        payload = response.json()
+
+        if isinstance(payload, dict):
+            data = payload.get("data", payload.get("result", []))
+        else:
+            data = payload
+
+        if isinstance(data, dict):
+            data = [data]
+
+        if not isinstance(data, list):
+
+            raise HTTPException(
+                status_code=502,
+                detail="Formato de resposta inesperado da Foxbit."
+            )
+
+        prices = []
+
+        for item in data:
+
+            if not isinstance(item, dict):
+                continue
+
+            market = str(
+                item.get("market_symbol", item.get("market", ""))
+            ).lower()
+
+            symbol = market_mapping.get(market)
+
+            if symbol not in ASSETS:
+                continue
+
+            last_trade = item.get("last_trade", {})
+
+            if not isinstance(last_trade, dict):
+                continue
+
+            price = last_trade.get("price")
+            trade_date = last_trade.get("date")
+
+            try:
+                price = float(price)
+            except (TypeError, ValueError):
+                continue
+
+            if price <= 0 or not trade_date:
+                continue
+
+            updated_at = parse_market_timestamp(trade_date)
+
+            if updated_at is None:
+                continue
+
+            prices.append({
+                "symbol": symbol,
+                "price": price,
+                "currency": "BRL",
+                "source": source_name,
+                "last_updated": updated_at,
+                "timestamp_type": "last_trade",
+                "market": market,
+                "trade_count": item.get(
+                    "rolling_24h", {}
+                ).get("trades_count"),
+                "bid": item.get("best_bid"),
+                "ask": item.get("best_ask")
+            })
+
+        if not prices:
+
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Foxbit não retornou negociações válidas "
+                    "para BTC, ETH ou SOL."
+                )
+            )
+
+        save_market_history(prices)
+
+        output = {
+            "source": source_name,
+            "status": "success",
+            "total": len(prices),
+            "prices": prices,
+            "cached": False,
+            "endpoint": FOXBIT_URL
+        }
+
+        market_cache["foxbit"] = {
+            "time": now,
+            "data": output
+        }
+
+        return output
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erro ao consultar Foxbit: {str(e)}"
+        )
+
+
+# ============================================================
 # TESTE DE CONEXÃO
 # ============================================================
 
@@ -1043,6 +1191,12 @@ def brasilbitcoin_route():
     return collect_brasilbitcoin()
 
 
+@router.get("/foxbit")
+def foxbit_route():
+
+    return collect_foxbit()
+
+
 # ============================================================
 # HISTÓRICO
 # ============================================================
@@ -1312,6 +1466,7 @@ def get_market():
         ("CoinGecko", collect_coingecko),
         ("Binance", collect_binance),
         ("CoinMarketCap", collect_coinmarketcap),
+        ("Foxbit", collect_foxbit),
         ("Brasil Bitcoin", collect_brasilbitcoin)
     ]
 
@@ -1382,6 +1537,7 @@ def compare_market_prices():
         ("CoinGecko", collect_coingecko),
         ("CoinMarketCap", collect_coinmarketcap),
         ("Binance", collect_binance),
+        ("Foxbit", collect_foxbit),
         ("Brasil Bitcoin", collect_brasilbitcoin)
     ]
 
@@ -1513,8 +1669,8 @@ def compare_market_prices():
 
             continue
 
-        # Brasil Bitcoin é complementar e não precisa
-        # estar sincronizada com as fontes em tempo real.
+        # Todas as fontes principais, incluindo Foxbit,
+        # participam da sincronização de cinco minutos.
         reference_prices = [
             item for item in valid_prices
             if item["source"] not in COMPLEMENTARY_SOURCES
@@ -1522,8 +1678,6 @@ def compare_market_prices():
 
         time_difference = None
 
-        # A sincronização de cinco minutos é aplicada
-        # somente às fontes principais.
         if len(reference_prices) >= 2:
 
             timestamps = [
@@ -1679,8 +1833,8 @@ def compare_market_prices():
 
         "notice": (
             "A comparação utiliza fontes com preços válidos. "
-            "CoinGecko, CoinMarketCap e Binance precisam "
-            "ter horários compatíveis de até cinco minutos. "
+            "CoinGecko, CoinMarketCap, Binance e Foxbit "
+            "precisam ter horários compatíveis de até cinco minutos. "
             "Brasil Bitcoin é uma fonte complementar, aceita "
             "com até 24 horas de idade e sem exigência de "
             "sincronização com as fontes principais. "
