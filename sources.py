@@ -1,7 +1,7 @@
 
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 import httpx
@@ -15,6 +15,8 @@ router = APIRouter(prefix="/sources", tags=["Fontes de dados"])
 
 market_cache = {}
 CACHE_DURATION = 60
+
+MAX_DATA_AGE_MINUTES = 30
 
 
 class Source(BaseModel):
@@ -44,7 +46,6 @@ def create_table():
                     category VARCHAR(100) NOT NULL,
                     api_url TEXT NOT NULL,
                     description TEXT,
-                    status VARCHAR(30) DEFAULT 'active',
                     created_at TIMESTAMPTZ DEFAULT NOW()
                 )
             """)
@@ -53,7 +54,7 @@ def create_table():
                 CREATE TABLE IF NOT EXISTS market_history (
                     id BIGSERIAL PRIMARY KEY,
                     symbol VARCHAR(20) NOT NULL,
-                    price NUMERIC(30, 12) NOT NULL,
+                    price NUMERIC(30,12) NOT NULL,
                     currency VARCHAR(10) NOT NULL,
                     source VARCHAR(100) NOT NULL,
                     source_updated_at TIMESTAMPTZ,
@@ -62,29 +63,28 @@ def create_table():
             """)
 
             cur.execute("""
-                CREATE INDEX IF NOT EXISTS
-                idx_market_history_symbol_date
+                CREATE INDEX IF NOT EXISTS idx_market_history_symbol_date
                 ON market_history (symbol, collected_at DESC)
             """)
 
+        conn.commit()
+
 
 def save_market_history(prices):
+    create_table()
+
     collected_at = datetime.now(timezone.utc)
 
     with get_connection() as conn:
         with conn.cursor() as cur:
 
-            for symbol, values in prices.items():
+            for item in prices:
+                updated_at = item.get("last_updated")
 
-                source_updated_at = values.get("last_updated")
-
-                if source_updated_at:
-                    try:
-                        source_updated_at = datetime.fromisoformat(
-                            source_updated_at.replace("Z", "+00:00")
-                        )
-                    except (ValueError, AttributeError):
-                        source_updated_at = None
+                if isinstance(updated_at, str):
+                    updated_at = datetime.fromisoformat(
+                        updated_at.replace("Z", "+00:00")
+                    )
 
                 cur.execute("""
                     INSERT INTO market_history (
@@ -97,13 +97,15 @@ def save_market_history(prices):
                     )
                     VALUES (%s, %s, %s, %s, %s, %s)
                 """, (
-                    symbol,
-                    values["price_brl"],
-                    "BRL",
-                    "CoinMarketCap",
-                    source_updated_at,
+                    item["symbol"],
+                    item["price"],
+                    item.get("currency", "BRL"),
+                    item["source"],
+                    updated_at,
                     collected_at
                 ))
+
+        conn.commit()
 
 
 @router.get("/test-connection")
@@ -119,10 +121,10 @@ def test_connection():
             "test": result[0]
         }
 
-    except Exception:
+    except Exception as e:
         raise HTTPException(
             status_code=503,
-            detail="Não foi possível conectar ao banco de dados."
+            detail=str(e)
         )
 
 
@@ -135,35 +137,29 @@ def list_sources():
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT id, name, category, api_url,
-                           description, status, created_at
+                           description, created_at
                     FROM sources
                     ORDER BY id
                 """)
 
                 rows = cur.fetchall()
 
-        sources = []
-
-        for row in rows:
-            sources.append({
+        return [
+            {
                 "id": row[0],
                 "name": row[1],
                 "category": row[2],
                 "api_url": row[3],
                 "description": row[4],
-                "status": row[5],
-                "created_at": row[6]
-            })
+                "created_at": row[5]
+            }
+            for row in rows
+        ]
 
-        return {
-            "total": len(sources),
-            "sources": sources
-        }
-
-    except Exception:
+    except Exception as e:
         raise HTTPException(
             status_code=503,
-            detail="Não foi possível consultar as fontes."
+            detail=str(e)
         )
 
 
@@ -174,25 +170,29 @@ def add_source(source: Source):
 
         with get_connection() as conn:
             with conn.cursor() as cur:
+
                 cur.execute("""
-                    SELECT id
-                    FROM sources
+                    SELECT id FROM sources
                     WHERE LOWER(name) = LOWER(%s)
                        OR LOWER(api_url) = LOWER(%s)
-                    LIMIT 1
-                """, (source.name, source.api_url))
+                """, (
+                    source.name,
+                    source.api_url
+                ))
 
-                existing = cur.fetchone()
-
-                if existing:
+                if cur.fetchone():
                     raise HTTPException(
                         status_code=409,
-                        detail="Essa fonte já está cadastrada."
+                        detail="Esta fonte já está cadastrada."
                     )
 
                 cur.execute("""
-                    INSERT INTO sources
-                    (name, category, api_url, description)
+                    INSERT INTO sources (
+                        name,
+                        category,
+                        api_url,
+                        description
+                    )
                     VALUES (%s, %s, %s, %s)
                     RETURNING id
                 """, (
@@ -202,21 +202,23 @@ def add_source(source: Source):
                     source.description
                 ))
 
-                new_id = cur.fetchone()[0]
+                source_id = cur.fetchone()[0]
+
+            conn.commit()
 
         return {
-            "message": "Fonte cadastrada com sucesso.",
-            "id": new_id,
-            "source": source.model_dump()
+            "status": "success",
+            "message": "Fonte cadastrada.",
+            "id": source_id
         }
 
     except HTTPException:
         raise
 
-    except Exception:
+    except Exception as e:
         raise HTTPException(
             status_code=503,
-            detail="Não foi possível cadastrar a fonte."
+            detail=str(e)
         )
 
 
@@ -231,81 +233,99 @@ def collect_coingecko():
 
     try:
         response = httpx.get(url, timeout=20)
-        response.raise_for_status()
 
+        if response.status_code == 429:
+            raise HTTPException(
+                status_code=429,
+                detail="CoinGecko limitou temporariamente as consultas."
+            )
+
+        response.raise_for_status()
         data = response.json()
 
-        required_assets = ["bitcoin", "ethereum", "solana"]
+        names = {
+            "bitcoin": "BTC",
+            "ethereum": "ETH",
+            "solana": "SOL"
+        }
 
-        for asset in required_assets:
-            if asset not in data or "brl" not in data[asset]:
-                raise HTTPException(
-                    status_code=502,
-                    detail="A CoinGecko retornou dados incompletos."
+        prices = []
+
+        for coin, symbol in names.items():
+            coin_data = data.get(coin, {})
+            price = coin_data.get("brl")
+
+            if price is None:
+                continue
+
+            updated_timestamp = coin_data.get("last_updated_at")
+
+            updated_at = None
+
+            if updated_timestamp:
+                updated_at = datetime.fromtimestamp(
+                    updated_timestamp,
+                    timezone.utc
                 )
 
-            if data[asset]["brl"] < 0:
-                raise HTTPException(
-                    status_code=502,
-                    detail="A CoinGecko retornou um preço inválido."
-                )
+            prices.append({
+                "symbol": symbol,
+                "price": price,
+                "currency": "BRL",
+                "source": "CoinGecko",
+                "last_updated": updated_at
+            })
+
+        if not prices:
+            raise HTTPException(
+                status_code=502,
+                detail="CoinGecko não retornou preços válidos."
+            )
+
+        save_market_history(prices)
 
         return {
             "source": "CoinGecko",
-            "collected_at": datetime.now(timezone.utc).isoformat(),
-            "currency": "BRL",
-            "data": data
+            "total": len(prices),
+            "prices": prices
         }
 
     except HTTPException:
         raise
 
-    except httpx.HTTPStatusError as error:
+    except Exception as e:
         raise HTTPException(
             status_code=502,
-            detail=f"A CoinGecko respondeu com status {error.response.status_code}."
-        )
-
-    except httpx.RequestError:
-        raise HTTPException(
-            status_code=503,
-            detail="Não foi possível acessar a CoinGecko."
-        )
-
-    except Exception:
-        raise HTTPException(
-            status_code=502,
-            detail="Erro ao processar os dados da CoinGecko."
+            detail=str(e)
         )
 
 
 @router.get("/coinmarketcap")
 def collect_coinmarketcap():
+    now = time.time()
+
+    cached = market_cache.get("coinmarketcap")
+
+    if cached and now - cached["time"] < CACHE_DURATION:
+        return {
+            **cached["data"],
+            "cached": True
+        }
 
     api_key = os.getenv("COINMARKETCAP_API_KEY")
 
     if not api_key:
         raise HTTPException(
-            status_code=503,
-            detail="Chave da API CoinMarketCap não configurada."
+            status_code=500,
+            detail="Chave da CoinMarketCap não configurada."
         )
 
-    cache_key = "coinmarketcap_brl"
-    current_time = time.time()
-
-    if cache_key in market_cache:
-        cached = market_cache[cache_key]
-
-        if current_time - cached["time"] < CACHE_DURATION:
-            result = cached["data"].copy()
-            result["cache"] = True
-            return result
-
-    url = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest"
+    url = (
+        "https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest"
+    )
 
     headers = {
-        "X-CMC_PRO_API_KEY": api_key,
-        "Accept": "application/json"
+        "X-CMC_PRO_API_KEY": api_key
     }
 
     params = {
@@ -323,14 +343,14 @@ def collect_coinmarketcap():
 
         if response.status_code in (401, 403):
             raise HTTPException(
-                status_code=502,
-                detail="A CoinMarketCap recusou a chave de API. Confira a configuração no Render."
+                status_code=response.status_code,
+                detail="A CoinMarketCap recusou a chave de API."
             )
 
         if response.status_code == 429:
             raise HTTPException(
                 status_code=429,
-                detail="Limite de requisições da CoinMarketCap atingido. Aguarde antes de tentar novamente."
+                detail="Limite de consultas da CoinMarketCap atingido."
             )
 
         response.raise_for_status()
@@ -338,42 +358,49 @@ def collect_coinmarketcap():
         result = response.json()
         data = result.get("data", {})
 
-        prices = {}
+        prices = []
 
         for symbol in ["BTC", "ETH", "SOL"]:
+            coin = data.get(symbol)
 
-            if symbol not in data:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Dados de {symbol} não encontrados."
-                )
+            if not coin:
+                continue
 
-            quote = data[symbol].get("quote", {}).get("BRL", {})
+            quote = coin.get("quote", {}).get("BRL", {})
             price = quote.get("price")
+            updated_at = quote.get("last_updated")
 
-            if price is None or price <= 0:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Preço inválido para {symbol}."
-                )
+            if price is None or float(price) <= 0:
+                continue
 
-            prices[symbol] = {
-                "price_brl": price,
-                "last_updated": quote.get("last_updated")
-            }
+            if not updated_at:
+                continue
 
-        output = {
-            "source": "CoinMarketCap",
-            "collected_at": datetime.now(timezone.utc).isoformat(),
-            "currency": "BRL",
-            "data": prices,
-            "cache": False
-        }
+            prices.append({
+                "symbol": symbol,
+                "price": price,
+                "currency": "BRL",
+                "source": "CoinMarketCap",
+                "last_updated": updated_at
+            })
+
+        if not prices:
+            raise HTTPException(
+                status_code=502,
+                detail="Nenhum preço válido foi recebido."
+            )
 
         save_market_history(prices)
 
-        market_cache[cache_key] = {
-            "time": current_time,
+        output = {
+            "source": "CoinMarketCap",
+            "total": len(prices),
+            "prices": prices,
+            "cached": False
+        }
+
+        market_cache["coinmarketcap"] = {
+            "time": now,
             "data": output
         }
 
@@ -382,22 +409,10 @@ def collect_coinmarketcap():
     except HTTPException:
         raise
 
-    except httpx.HTTPStatusError as error:
+    except Exception as e:
         raise HTTPException(
             status_code=502,
-            detail=f"Erro HTTP da CoinMarketCap: {error.response.status_code}."
-        )
-
-    except httpx.RequestError:
-        raise HTTPException(
-            status_code=503,
-            detail="Não foi possível acessar a CoinMarketCap."
-        )
-
-    except Exception:
-        raise HTTPException(
-            status_code=502,
-            detail="Erro ao processar os dados da CoinMarketCap."
+            detail=str(e)
         )
 
 
@@ -433,10 +448,8 @@ def get_market_history(
 
                 rows = cur.fetchall()
 
-        history = []
-
-        for row in rows:
-            history.append({
+        history = [
+            {
                 "id": row[0],
                 "symbol": row[1],
                 "price": row[2],
@@ -444,15 +457,144 @@ def get_market_history(
                 "source": row[4],
                 "source_updated_at": row[5],
                 "collected_at": row[6]
-            })
+            }
+            for row in rows
+        ]
 
         return {
             "total": len(history),
             "history": history
         }
 
-    except Exception:
+    except Exception as e:
         raise HTTPException(
             status_code=503,
-            detail="Não foi possível consultar o histórico de mercado."
+            detail=str(e)
+        )
+
+
+def validate_market_record(record):
+    now = datetime.now(timezone.utc)
+
+    reasons = []
+
+    symbol = record[0]
+    price = record[1]
+    currency = record[2]
+    source = record[3]
+    source_updated_at = record[4]
+    collected_at = record[5]
+
+    if price is None or price <= 0:
+        reasons.append("Preço inválido ou menor que zero.")
+
+    if not source:
+        reasons.append("Origem dos dados não identificada.")
+
+    if not currency:
+        reasons.append("Moeda de referência não identificada.")
+
+    if collected_at is None:
+        reasons.append("Data de coleta ausente.")
+
+    elif collected_at > now + timedelta(minutes=5):
+        reasons.append("Data de coleta está no futuro.")
+
+    elif now - collected_at > timedelta(
+        minutes=MAX_DATA_AGE_MINUTES
+    ):
+        reasons.append("Registro coletado há mais de 30 minutos.")
+
+    if source_updated_at is None:
+        reasons.append("Data de atualização da fonte ausente.")
+
+    elif source_updated_at > now + timedelta(minutes=5):
+        reasons.append("Atualização da fonte está no futuro.")
+
+    elif now - source_updated_at > timedelta(
+        minutes=MAX_DATA_AGE_MINUTES
+    ):
+        reasons.append("Dados da fonte estão desatualizados.")
+
+    if reasons:
+        status = "attention"
+    else:
+        status = "valid_single_source"
+
+    return {
+        "symbol": symbol,
+        "price": price,
+        "currency": currency,
+        "source": source,
+        "source_updated_at": source_updated_at,
+        "collected_at": collected_at,
+        "status": status,
+        "checks": {
+            "positive_price": price is not None and price > 0,
+            "identified_source": bool(source),
+            "identified_currency": bool(currency),
+            "collection_date_present": collected_at is not None,
+            "source_date_present": source_updated_at is not None,
+            "cross_source_consistency": "not_checked"
+        },
+        "reasons": reasons
+    }
+
+
+@router.get("/validation")
+def validate_market_data():
+    try:
+        create_table()
+
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+
+                cur.execute("""
+                    SELECT DISTINCT ON (symbol)
+                        symbol,
+                        price,
+                        currency,
+                        source,
+                        source_updated_at,
+                        collected_at
+                    FROM market_history
+                    ORDER BY symbol, collected_at DESC
+                """)
+
+                rows = cur.fetchall()
+
+        results = [
+            validate_market_record(row)
+            for row in rows
+        ]
+
+        valid_count = sum(
+            1 for item in results
+            if item["status"] == "valid_single_source"
+        )
+
+        attention_count = sum(
+            1 for item in results
+            if item["status"] == "attention"
+        )
+
+        return {
+            "system": "Zuleide",
+            "validation": "completed",
+            "total_assets": len(results),
+            "valid": valid_count,
+            "attention": attention_count,
+            "cross_source_comparison": "unavailable",
+            "message": (
+                "Os dados foram avaliados individualmente. "
+                "A comparação entre fontes depende da integração "
+                "de uma segunda fonte de preços."
+            ),
+            "results": results
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail=str(e)
         )
