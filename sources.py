@@ -17,6 +17,8 @@ market_cache = {}
 CACHE_DURATION = 60
 COINGECKO_COOLDOWN = 300
 MAX_DATA_AGE_MINUTES = 30
+MAX_COMPARISON_TIME_DIFFERENCE_MINUTES = 5
+MAX_DIVERGENCE_PERCENT = 2.0
 
 
 class Source(BaseModel):
@@ -79,7 +81,6 @@ def create_table():
 
 def save_market_history(prices):
     create_table()
-
     collected_at = datetime.now(timezone.utc)
 
     with get_connection() as conn:
@@ -210,7 +211,6 @@ def clear_source_cooldown(source):
 
 def get_database_fallback():
     records = get_latest_prices()
-
     results = []
     now = datetime.now(timezone.utc)
 
@@ -728,3 +728,201 @@ def get_market():
 
     except Exception as e:
         raise HTTPException(status_code=503, detail=str(e))
+
+
+def parse_market_timestamp(value):
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            )
+
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+
+            return parsed
+
+        except ValueError:
+            return None
+
+    return None
+
+
+def compare_market_prices():
+    gecko_data = collect_coingecko()
+
+    if gecko_data.get("status") != "success":
+        return {
+            "system": "Zuleide",
+            "status": "incomplete",
+            "comparison_available": False,
+            "reason": gecko_data.get(
+                "message",
+                "CoinGecko não forneceu dados atuais."
+            ),
+            "results": []
+        }
+
+    cmc_data = collect_coinmarketcap()
+
+    gecko_prices = {
+        item["symbol"]: item
+        for item in gecko_data.get("prices", [])
+    }
+
+    cmc_prices = {
+        item["symbol"]: item
+        for item in cmc_data.get("prices", [])
+    }
+
+    now = datetime.now(timezone.utc)
+    results = []
+
+    for symbol in ["BTC", "ETH", "SOL"]:
+        gecko = gecko_prices.get(symbol)
+        cmc = cmc_prices.get(symbol)
+
+        if not gecko or not cmc:
+            results.append({
+                "symbol": symbol,
+                "status": "missing_source",
+                "message": "Faltam cotações de uma ou das duas fontes."
+            })
+            continue
+
+        gecko_price = float(gecko["price"])
+        cmc_price = float(cmc["price"])
+
+        gecko_time = parse_market_timestamp(
+            gecko.get("last_updated")
+        )
+
+        cmc_time = parse_market_timestamp(
+            cmc.get("last_updated")
+        )
+
+        if gecko_price <= 0 or cmc_price <= 0:
+            results.append({
+                "symbol": symbol,
+                "status": "invalid_price"
+            })
+            continue
+
+        if not gecko_time or not cmc_time:
+            results.append({
+                "symbol": symbol,
+                "status": "invalid_timestamp"
+            })
+            continue
+
+        gecko_age = (
+            now - gecko_time
+        ).total_seconds() / 60
+
+        cmc_age = (
+            now - cmc_time
+        ).total_seconds() / 60
+
+        time_difference = abs(
+            (gecko_time - cmc_time).total_seconds()
+        ) / 60
+
+        if gecko_age < -5 or cmc_age < -5:
+            results.append({
+                "symbol": symbol,
+                "status": "invalid_timestamp",
+                "message": "Uma fonte apresentou horário futuro."
+            })
+            continue
+
+        if (
+            gecko_age > MAX_DATA_AGE_MINUTES
+            or cmc_age > MAX_DATA_AGE_MINUTES
+        ):
+            results.append({
+                "symbol": symbol,
+                "status": "stale_data",
+                "message": "Uma ou ambas as cotações estão antigas."
+            })
+            continue
+
+        if time_difference > MAX_COMPARISON_TIME_DIFFERENCE_MINUTES:
+            results.append({
+                "symbol": symbol,
+                "status": "different_update_times",
+                "message": "Os horários das cotações diferem mais do que o limite permitido.",
+                "time_difference_minutes": round(
+                    time_difference, 2
+                )
+            })
+            continue
+
+        divergence = (
+            abs(gecko_price - cmc_price)
+            / ((gecko_price + cmc_price) / 2)
+        ) * 100
+
+        results.append({
+            "symbol": symbol,
+            "currency": "BRL",
+            "status": "compared",
+            "prices": {
+                "coingecko": gecko_price,
+                "coinmarketcap": cmc_price
+            },
+            "divergence_percent": round(divergence, 4),
+            "divergence_alert": (
+                divergence > MAX_DIVERGENCE_PERCENT
+            ),
+            "time_difference_minutes": round(
+                time_difference, 2
+            ),
+            "source_ages_minutes": {
+                "coingecko": round(gecko_age, 2),
+                "coinmarketcap": round(cmc_age, 2)
+            }
+        })
+
+    comparable = [
+        item for item in results
+        if item["status"] == "compared"
+    ]
+
+    return {
+        "system": "Zuleide",
+        "module": "Price Comparison",
+        "status": "completed",
+        "comparison_available": len(comparable) > 0,
+        "sources": [
+            "CoinGecko",
+            "CoinMarketCap"
+        ],
+        "total_assets": len(results),
+        "compared_assets": len(comparable),
+        "divergence_threshold_percent": MAX_DIVERGENCE_PERCENT,
+        "results": results,
+        "notice": (
+            "Divergência não significa automaticamente que "
+            "uma fonte esteja errada."
+        )
+    }
+
+
+@router.get("/compare")
+def compare_prices():
+    try:
+        return compare_market_prices()
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail=str(e)
+        )
