@@ -1,5 +1,6 @@
 
 import os
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -11,6 +12,11 @@ from pydantic import BaseModel, Field
 
 
 router = APIRouter(prefix="/sources", tags=["Fontes de dados"])
+
+
+# Cache temporário para evitar chamadas repetidas
+market_cache = {}
+CACHE_DURATION = 60
 
 
 class Source(BaseModel):
@@ -215,4 +221,124 @@ def collect_coingecko():
         raise HTTPException(
             status_code=502,
             detail="Erro ao processar os dados da CoinGecko."
+        )
+
+
+@router.get("/coinmarketcap")
+def collect_coinmarketcap():
+
+    api_key = os.getenv("COINMARKETCAP_API_KEY")
+
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Chave da API CoinMarketCap não configurada."
+        )
+
+    cache_key = "coinmarketcap_brl"
+    current_time = time.time()
+
+    if cache_key in market_cache:
+        cached = market_cache[cache_key]
+
+        if current_time - cached["time"] < CACHE_DURATION:
+            result = cached["data"].copy()
+            result["cache"] = True
+            return result
+
+    url = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/quotes/latest"
+
+    headers = {
+        "X-CMC_PRO_API_KEY": api_key,
+        "Accept": "application/json"
+    }
+
+    params = {
+        "symbol": "BTC,ETH,SOL",
+        "convert": "BRL"
+    }
+
+    try:
+        response = httpx.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=20
+        )
+
+        if response.status_code in (401, 403):
+            raise HTTPException(
+                status_code=502,
+                detail="A CoinMarketCap recusou a chave de API. Confira a configuração no Render."
+            )
+
+        if response.status_code == 429:
+            raise HTTPException(
+                status_code=429,
+                detail="Limite de requisições da CoinMarketCap atingido. Aguarde antes de tentar novamente."
+            )
+
+        response.raise_for_status()
+
+        result = response.json()
+        data = result.get("data", {})
+
+        prices = {}
+
+        for symbol in ["BTC", "ETH", "SOL"]:
+
+            if symbol not in data:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Dados de {symbol} não encontrados."
+                )
+
+            quote = data[symbol].get("quote", {}).get("BRL", {})
+            price = quote.get("price")
+
+            if price is None or price <= 0:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Preço inválido para {symbol}."
+                )
+
+            prices[symbol] = {
+                "price_brl": price,
+                "last_updated": quote.get("last_updated")
+            }
+
+        output = {
+            "source": "CoinMarketCap",
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "currency": "BRL",
+            "data": prices,
+            "cache": False
+        }
+
+        market_cache[cache_key] = {
+            "time": current_time,
+            "data": output
+        }
+
+        return output
+
+    except HTTPException:
+        raise
+
+    except httpx.HTTPStatusError as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erro HTTP da CoinMarketCap: {error.response.status_code}."
+        )
+
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível acessar a CoinMarketCap."
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Erro ao processar os dados da CoinMarketCap."
         )
